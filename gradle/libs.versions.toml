@@ -12,6 +12,8 @@ groovy = "org.apache.groovy:groovy:4.0.29"
 jsr305 = "com.google.code.findbugs:jsr305:3.0.2"
 junit-launcher = { module = "org.junit.platform:junit-platform-launcher", version.ref = "junit" }
 junit-platform-engine = { module = "org.junit.platform:junit-platform-engine", version.ref = "junit" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter", version.ref = "junit" }
+junit-platform-testkit = { module = "org.junit.platform:junit-platform-testkit", version.ref = "junit" }
 junit-vintage = { module = "org.junit.vintage:junit-vintage-engine", version.ref = "junit" }
 junit4 = "junit:junit:4.13.2"
 spock-core = { module = "org.spockframework:spock-core", version.ref = "spock" }
