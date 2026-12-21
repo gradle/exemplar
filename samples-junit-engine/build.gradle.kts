@@ -10,6 +10,10 @@ dependencies {
     implementation(libs.junit.platform.engine)
     implementation(libs.commons.io)
     implementation(libs.commons.lang3)
+
+    testImplementation(libs.junit.jupiter)
+    testImplementation(libs.junit.platform.testkit)
+    testRuntimeOnly(libs.junit.launcher)
 }
 
 testing {

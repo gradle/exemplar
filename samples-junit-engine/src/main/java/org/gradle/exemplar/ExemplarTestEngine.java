@@ -72,16 +72,25 @@ public class ExemplarTestEngine implements TestEngine {
 
     @Override
     public void execute(ExecutionRequest executionRequest) {
-        LOGGER.info(() -> "Executing tests with engine: " + executionRequest.getRootTestDescriptor().getUniqueId());
-        File tmpDir = createTmpDir(executionRequest);
+        TestDescriptor root = executionRequest.getRootTestDescriptor();
+        LOGGER.info(() -> "Executing tests with engine: " + root.getUniqueId());
         EngineExecutionListener listener = executionRequest.getEngineExecutionListener();
-        executionRequest.getRootTestDescriptor().getChildren().forEach(test -> {
-            if (test instanceof ExemplarSampleDescriptor) {
-                execute(((ExemplarSampleDescriptor) test), tmpDir, executionRequest, listener);
-            } else {
-                throw new IllegalStateException("Cannot execute test: " + test + " of type: " + test.getClass().getName());
+        listener.executionStarted(root);
+        try {
+            File tmpDir = createTmpDir(executionRequest);
+            populateSampleModifiers(executionRequest);
+            populateOutputNormalizers(executionRequest);
+            for (TestDescriptor test : root.getChildren()) {
+                if (test instanceof ExemplarSampleDescriptor) {
+                    execute((ExemplarSampleDescriptor) test, tmpDir, listener);
+                } else {
+                    throw new IllegalStateException("Cannot execute test: " + test + " of type: " + test.getClass().getName());
+                }
             }
-        });
+            listener.executionFinished(root, TestExecutionResult.successful());
+        } catch (Throwable t) {
+            listener.executionFinished(root, TestExecutionResult.failed(t));
+        }
     }
 
     private static File createTmpDir(ExecutionRequest request) {
@@ -119,62 +128,63 @@ public class ExemplarTestEngine implements TestEngine {
         }
     }
 
-    private void execute(ExemplarSampleDescriptor test, File tmpDir, ExecutionRequest request, EngineExecutionListener listener) {
-        populateSampleModifiers(request);
-        populateOutputNormalizers(request);
-
+    private void execute(ExemplarSampleDescriptor test, File tmpDir, EngineExecutionListener listener) {
+        listener.executionStarted(test);
         Sample sample = test.getSample();
         if (sample instanceof InvalidSample) {
             listener.executionFinished(test, TestExecutionResult.failed(((InvalidSample) sample).getException()));
-        } else {
-            listener.executionStarted(test);
-            try {
-                final Sample testSpecificSample = initSample(sample, tmpDir);
-                File baseWorkingDir = testSpecificSample.getProjectDir();
-
-                // Execute and verify each command
-                for (TestDescriptor child : test.getChildren()) {
-                    ExemplarCommandDescriptor childDescriptor = (ExemplarCommandDescriptor) child;
-                    listener.executionStarted(childDescriptor);
-                    Command command = childDescriptor.getCommand();
-
-                    File workingDir = baseWorkingDir;
-
-                    if (command.getExecutionSubdirectory() != null) {
-                        workingDir = new File(workingDir, command.getExecutionSubdirectory());
-                    }
-
-                    // This should be some kind of plugable executor rather than hard-coded here
-                    if (command.getExecutable().equals("cd")) {
-                        baseWorkingDir = new File(baseWorkingDir, command.getArgs().get(0)).getCanonicalFile();
-                        continue;
-                    }
-
-                    CommandExecutionResult result = execute(getExecutionMetadata(testSpecificSample.getProjectDir()), workingDir, command);
-                    listener.reportingEntryPublished(childDescriptor, ReportEntry.from("exitCode", String.valueOf(result.getExitCode())));
-                    if (result.getExitCode() != 0 && !command.isExpectFailure()) {
-                        String message = String.format("Expected sample invocation to succeed but it failed.%nCommand was: '%s %s'%nWorking directory: '%s'%n[BEGIN OUTPUT]%n%s%n[END OUTPUT]%n", command.getExecutable(), StringUtils.join(command.getArgs(), " "), workingDir.getAbsolutePath(), result.getOutput());
-                        listener.executionFinished(childDescriptor, TestExecutionResult.failed(new RuntimeException(message)));
-                    } else if (result.getExitCode() == 0 && command.isExpectFailure()) {
-                        String message = String.format("Expected sample invocation to fail but it succeeded.%nCommand was: '%s %s'%nWorking directory: '%s'%n[BEGIN OUTPUT]%n%s%n[END OUTPUT]%n", command.getExecutable(), StringUtils.join(command.getArgs(), " "), workingDir.getAbsolutePath(), result.getOutput());
-                        listener.executionFinished(childDescriptor, TestExecutionResult.failed(new RuntimeException(message)));
-                    }
-                    try {
-                        verifyOutput(command, result);
-                        listener.executionFinished(childDescriptor, TestExecutionResult.successful());
-                    } catch (Throwable e) {
-                        listener.executionFinished(childDescriptor, TestExecutionResult.failed(e));
-                    }
+            return;
+        }
+        try {
+            Sample testSpecificSample = initSample(sample, tmpDir);
+            File baseWorkingDir = testSpecificSample.getProjectDir();
+            for (TestDescriptor child : test.getChildren()) {
+                ExemplarCommandDescriptor childDescriptor = (ExemplarCommandDescriptor) child;
+                listener.executionStarted(childDescriptor);
+                try {
+                    baseWorkingDir = execute(childDescriptor, testSpecificSample, baseWorkingDir, listener);
+                    listener.executionFinished(childDescriptor, TestExecutionResult.successful());
+                } catch (Throwable t) {
+                    listener.executionFinished(childDescriptor, TestExecutionResult.failed(t));
                 }
-                listener.executionFinished(test, TestExecutionResult.successful());
-            } catch (Throwable t) {
-                listener.executionFinished(test, TestExecutionResult.failed(t));
             }
+            listener.executionFinished(test, TestExecutionResult.successful());
+        } catch (Throwable t) {
+            listener.executionFinished(test, TestExecutionResult.failed(t));
         }
     }
 
+    // Returns the base working directory for the following commands
+    private File execute(ExemplarCommandDescriptor descriptor, Sample sample, File baseWorkingDir, EngineExecutionListener listener) throws IOException {
+        Command command = descriptor.getCommand();
+        // This should be some kind of plugable executor rather than hard-coded here
+        if (command.getExecutable().equals("cd")) {
+            return new File(baseWorkingDir, command.getArgs().get(0)).getCanonicalFile();
+        }
+
+        File workingDir = command.getExecutionSubdirectory() == null ? baseWorkingDir : new File(baseWorkingDir, command.getExecutionSubdirectory());
+        CommandExecutionResult result = execute(getExecutionMetadata(sample.getProjectDir()), workingDir, command);
+        listener.reportingEntryPublished(descriptor, ReportEntry.from("exitCode", String.valueOf(result.getExitCode())));
+        if (result.getExitCode() != 0 && !command.isExpectFailure()) {
+            throw new AssertionError(failureMessage("Expected sample invocation to succeed but it failed.", command, workingDir, result));
+        } else if (result.getExitCode() == 0 && command.isExpectFailure()) {
+            throw new AssertionError(failureMessage("Expected sample invocation to fail but it succeeded.", command, workingDir, result));
+        }
+        verifyOutput(command, result);
+        return baseWorkingDir;
+    }
+
+    private static String failureMessage(String summary, Command command, File workingDir, CommandExecutionResult result) {
+        List<String> commandLine = new ArrayList<>();
+        commandLine.add(command.getExecutable());
+        commandLine.addAll(command.getFlags());
+        commandLine.addAll(command.getArgs());
+        return String.format("%s%nCommand was: '%s'%nWorking directory: '%s'%n[BEGIN OUTPUT]%n%s%n[END OUTPUT]%n",
+            summary, String.join(" ", commandLine), workingDir.getAbsolutePath(), result.getOutput());
+    }
+
     private void populateSampleModifiers(ExecutionRequest request) {
-        populateFromSystemProperty(request, "exemplar.output.modifiers", sampleModifiers);
+        populateFromSystemProperty(request, "exemplar.sample.modifiers", sampleModifiers);
     }
 
     private void populateOutputNormalizers(ExecutionRequest request) {
@@ -182,6 +192,7 @@ public class ExemplarTestEngine implements TestEngine {
     }
 
     private static <T> void populateFromSystemProperty(ExecutionRequest request, String propertyName, Set<T> targetSet) {
+        targetSet.clear();
         Optional<String> values = request.getConfigurationParameters().get(propertyName);
         boolean hasValues = values.isPresent() && !values.get().trim().isEmpty();
         if (hasValues) {
